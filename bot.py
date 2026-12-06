@@ -1,16 +1,21 @@
 import os
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+)
 import db
 from db import WIB
 from functools import wraps
 
 load_dotenv()
 TOKEN = os.getenv("BOT_TOKEN")
-
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+FMT = "%Y-%m-%d %H:%M"
 
 def hanya_owner(func):
     """Decorator: tolak siapa pun yang bukan pemilik bot."""
@@ -105,7 +110,73 @@ async def hapus(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text(f"Jadwal {jid} nggak ketemu.")
 
-    
+
+def tombol_pengingat(jadwal_id):
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Selesai", callback_data=f"selesai:{jadwal_id}"),
+                InlineKeyboardButton("⏳ Tunda 30 mnt", callback_data=f"tunda:{jadwal_id}"),
+            ]
+        ]
+    )
+
+
+async def tombol(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    chat_id = update.effective_chat.id
+
+    # decorator hanya_owner nggak bisa dipakai di sini (nggak ada update.message)
+    if chat_id != OWNER_ID:
+        await query.answer("Bot ini privat.", show_alert=True)
+        return
+
+    await query.answer()  # matiin indikator loading di tombol
+
+    aksi, id_str = query.data.split(":")
+    jid = int(id_str)
+
+    if aksi == "selesai":
+        ok = db.ubah_status(chat_id, jid, "selesai")
+        hasil = "✅ Mantap, ditandai selesai." if ok else "Jadwal nggak ketemu."
+    else:
+        waktu_baru = (datetime.now(WIB) + timedelta(minutes=30)).strftime(FMT)
+        ok = db.tunda_jadwal(chat_id, jid, waktu_baru)
+        if ok:
+            hasil = f"⏳ Ditunda, diingetin lagi jam {waktu_baru[11:]} WIB."
+        else:
+            hasil = "Jadwal nggak ketemu atau udah selesai."
+
+    # edit pesan: tambah hasil, tombol hilang biar nggak kepencet dua kali
+    await query.edit_message_text(f"{query.message.text}\n\n{hasil}")
+
+async def cek_pengingat(context: ContextTypes.DEFAULT_TYPE):
+    sekarang = datetime.now(WIB)
+    now_str = sekarang.strftime(FMT)
+    batas_str = (sekarang + timedelta(minutes=15)).strftime(FMT)
+    lewat_str = (sekarang - timedelta(minutes=30)).strftime(FMT)
+
+    # pengingat awal: mulai dalam 15 menit
+    for j in db.ambil_akan_mulai(now_str, batas_str):
+        mulai = datetime.strptime(j["waktu_mulai"], FMT).replace(tzinfo=WIB)
+        menit = max(1, round((mulai - sekarang).total_seconds() / 60))
+        await context.bot.send_message(
+            chat_id=j["chat_id"],
+            text=f"⏰ woiii lerrr {menit} menit lagi: {j['judul']} jangan lupaaa",
+            reply_markup=tombol_pengingat(j["id"])
+        )
+        db.tandai_pengingat(j["id"], "kirim_15")
+
+    # pengingat tepat waktu: pancing buat mulai
+    for j in db.ambil_sudah_mulai(now_str, lewat_str):
+        await context.bot.send_message(
+            chat_id=j["chat_id"],
+            text=f"🚀 Waktunya: {j['judul']}. Udah mulai? kalau belum, gerak anjg jgn malas",
+            reply_markup=tombol_pengingat(j["id"])
+        )
+        db.tandai_pengingat(j["id"], "kirim_mulai")
+        db.tandai_pengingat(j["id"], "kirim_15")
+
 def main():
     if not TOKEN:
         raise SystemExit("BOT_TOKEN belum diisi di file .env")
@@ -120,6 +191,8 @@ def main():
     app.add_handler(CommandHandler("besok", besok))
     app.add_handler(CommandHandler("selesai", selesai))
     app.add_handler(CommandHandler("hapus", hapus))
+    app.job_queue.run_repeating(cek_pengingat, interval=60, first=5)
+    app.add_handler(CallbackQueryHandler(tombol, pattern=r"^(selesai|tunda):\d+$"))
     print("Bot jalan. Tekan Ctrl+C untuk stop mek.")
     app.run_polling()
 

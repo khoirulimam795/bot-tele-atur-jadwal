@@ -22,7 +22,9 @@ def init_db():
                 judul        TEXT NOT NULL,
                 waktu_mulai  TEXT NOT NULL,
                 status       TEXT NOT NULL DEFAULT 'belum',
-                dibuat_pada  TEXT NOT NULL
+                dibuat_pada  TEXT NOT NULL,
+                kirim_15     INTEGER NOT NULL DEFAULT 0,
+                kirim_mulai  INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -75,9 +77,44 @@ def hapus_jadwal(chat_id, jadwal_id):
         )
         return cur.rowcount > 0
 
+def ambil_akan_mulai(now_str, batas_str):
+    """Jadwal yang mulai dalam 15 menit ke depan dan belum diingatkan."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM jadwal WHERE status = 'belum' AND kirim_15 = 0 "
+            "AND waktu_mulai > ? AND waktu_mulai <= ?",
+            (now_str, batas_str),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def ambil_sudah_mulai(now_str, lewat_str):
+    """Jadwal yang waktunya udah tiba (maksimal 30 menit lalu) dan belum diingatkan."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM jadwal WHERE status = 'belum' AND kirim_mulai = 0 "
+            "AND waktu_mulai <= ? AND waktu_mulai >= ?",
+            (now_str, lewat_str),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def tandai_pengingat(jadwal_id, kolom):
+    # nama kolom nggak bisa pakai tanda ?, jadi dibatasi ke daftar aman
+    if kolom not in ("kirim_15", "kirim_mulai"):
+        raise ValueError("kolom tidak valid")
+    with get_conn() as conn:
+        conn.execute(f"UPDATE jadwal SET {kolom} = 1 WHERE id = ?", (jadwal_id,))
+
+def tunda_jadwal(chat_id, jadwal_id, waktu_baru):
+    """Geser jadwal ke waktu_baru dan reset penanda pengingat."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE jadwal SET waktu_mulai = ?, kirim_15 = 0, kirim_mulai = 0 "
+            "WHERE id = ? AND chat_id = ? AND status = 'belum'",
+            (waktu_baru, jadwal_id, chat_id),
+        )
+        return cur.rowcount > 0
+
 if __name__ == "__main__":
     init_db()
-    new_id = tambah_jadwal(123, "Tes belajar RAG", "2026-12-08 20:00")
-    print("Jadwal baru id:", new_id)
-    for j in ambil_semua(123):
-        print(j)
